@@ -1,4 +1,0 @@
-# Installed as /opt/cert-renewal/inventory/host_vars/bastion.yml (bastion only).
-# renew-host-certs runs on bastion itself, so bastion is reached locally, not over SSH.
-# Lives in cert-renewal/, not inventory/, so mgmt-services' runs are unaffected.
-ansible_connection: local
