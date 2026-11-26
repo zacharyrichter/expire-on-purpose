@@ -1,0 +1,111 @@
+---
+# cert-expiry-check.yml
+# Read-only monthly check of SSH host cert expiry and principals for every host
+# in host_certs, plus the management host's own outbound user certs.
+# Runs as the admin user on the management host, connects as the ansible account,
+# no become, changes nothing.
+# Writes a report to $CERT_REPORT (default /tmp/cert-expiry-report.txt);
+# the cert-expiry-check systemd unit sends it to the notification server.
+# Manual run:  ansible-playbook playbooks/cert-expiry-check.yml [-e warn_days=300]
+
+- name: Check SSH host certs
+  hosts: host_certs
+  gather_facts: false
+  become: false
+  vars:
+    cert_path: /etc/ssh/ssh_host_ed25519_key-cert.pub
+    warn_days: 60
+  tasks:
+    - name: Read host cert
+      ansible.builtin.command:
+        argv: [ssh-keygen, -L, -f, "{{ cert_path }}"]
+      register: cert
+      changed_when: false
+      failed_when: false
+
+    - name: Evaluate host cert
+      ansible.builtin.set_fact:
+        cert_line: >-
+          {%- set ns = namespace(on=false, p=[], to='') -%}
+          {%- for l in cert.stdout_lines | default([]) -%}
+          {%- set w = l.split() -%}
+          {%- if w[:1] == ['Valid:'] and w | length == 5 -%}{%- set ns.to = w[4] -%}{%- endif -%}
+          {%- if 'Critical Options:' in l -%}{%- set ns.on = false -%}{%- endif -%}
+          {%- if ns.on and w | length > 0 -%}{%- set ns.p = ns.p + [w[0]] -%}{%- endif -%}
+          {%- if w[:1] == ['Principals:'] -%}{%- set ns.on = true -%}{%- endif -%}
+          {%- endfor -%}
+          {%- set expected = [inventory_hostname, inventory_hostname ~ '.' ~ cert_domain, cert_ip] -%}
+          {%- if cert.rc != 0 -%}
+          WARN {{ inventory_hostname }}: no host cert at {{ cert_path }}
+          {%- elif not ns.to -%}
+          WARN {{ inventory_hostname }}: no expiry date found in cert
+          {%- else -%}
+          {%- set days = (ns.to | to_datetime('%Y-%m-%dT%H:%M:%S') - now()).days -%}
+          {%- if ns.p != expected -%}
+          WARN {{ inventory_hostname }}: principals {{ ns.p | join(',') }} do not match inventory {{ expected | join(',') }}
+          {%- elif days < warn_days | int -%}
+          WARN {{ inventory_hostname }}: expires {{ ns.to[:10] }} ({{ days }} days)
+          {%- else -%}
+          OK   {{ inventory_hostname }}: expires {{ ns.to[:10] }} ({{ days }} days)
+          {%- endif -%}
+          {%- endif -%}
+
+- name: Check the management host's user certs and write report
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    nl: "\n"
+    warn_days: 60
+    report_file: "{{ lookup('ansible.builtin.env', 'CERT_REPORT') | default('/tmp/cert-expiry-report.txt', true) }}"
+    user_certs:
+      - "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh/outbound-admin-cert.pub"
+      - "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh/outbound-ansible-cert.pub"
+  tasks:
+    - name: Read user certs
+      ansible.builtin.command:
+        argv: [ssh-keygen, -L, -f, "{{ item }}"]
+      loop: "{{ user_certs }}"
+      register: ucert
+      changed_when: false
+      failed_when: false
+
+    - name: Build report
+      ansible.builtin.set_fact:
+        report_text: >-
+          {%- set ns = namespace(out=[]) -%}
+          {%- for h in groups['host_certs'] -%}
+          {%- set ns.out = ns.out + [hostvars[h].cert_line | default('WARN ' ~ h ~ ': unreachable, no result')] -%}
+          {%- endfor -%}
+          {%- for r in ucert.results -%}
+          {%- set c = namespace(to='', forever=false) -%}
+          {%- for l in r.stdout_lines | default([]) -%}
+          {%- set w = l.split() -%}
+          {%- if w[:1] == ['Valid:'] and w | length == 5 -%}{%- set c.to = w[4] -%}{%- endif -%}
+          {%- if w == ['Valid:', 'forever'] -%}{%- set c.forever = true -%}{%- endif -%}
+          {%- endfor -%}
+          {%- set n = 'user cert ' ~ (r.item | basename) -%}
+          {%- if r.rc != 0 -%}
+          {%- set ns.out = ns.out + ['WARN ' ~ n ~ ': not found'] -%}
+          {%- elif c.forever -%}
+          {%- set ns.out = ns.out + ['OK   ' ~ n ~ ': no expiry'] -%}
+          {%- elif not c.to -%}
+          {%- set ns.out = ns.out + ['WARN ' ~ n ~ ': no expiry date found'] -%}
+          {%- else -%}
+          {%- set days = (c.to | to_datetime('%Y-%m-%dT%H:%M:%S') - now()).days -%}
+          {%- set ns.out = ns.out + [('WARN ' if days < warn_days | int else 'OK   ') ~ n ~ ': expires ' ~ c.to[:10] ~ ' (' ~ days ~ ' days)'] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set warn = ns.out | select('match', 'WARN') | list | length -%}
+          {{ ('WARNING (' ~ warn ~ ' need attention)') if warn else 'OK' }}{{ nl }}Hosts: {{ groups['host_certs'] | length }}, warn under {{ warn_days }} days{{ nl }}{{ ns.out | join(nl) }}
+
+    - name: Write report
+      ansible.builtin.copy:
+        content: "{{ report_text }}\n"
+        dest: "{{ report_file }}"
+        mode: "0600"
+
+    - name: Show report
+      ansible.builtin.debug:
+        msg: "{{ report_text.splitlines() }}"
