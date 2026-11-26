@@ -1,0 +1,11 @@
+# cert-expiry-check.timer
+[Unit]
+Description=Monthly SSH host cert expiry check
+
+[Timer]
+OnCalendar=*-*-01 10:00:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

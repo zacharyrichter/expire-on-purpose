@@ -1,0 +1,247 @@
+#!/bin/bash
+# renew-host-certs - sign and deploy SSH host certs (the host CA) from the bastion.
+#
+# Source of truth: the ansible-playbooks repo on the internal Git server (Gitea), cert-renewal/ folder.
+# Installed root-owned and read-only in /opt/cert-renewal by "sudo renew-host-certs update".
+#
+# Usage (as the admin user, on the bastion):
+#   renew-host-certs --preflight [--limit HOSTS]   reachability + signing plan, no key, no prompts
+#   renew-host-certs [--limit HOSTS]               full renewal (age passphrase, then sudo password)
+#   renew-host-certs --cleanup                     shred a leftover CA key directory
+#   sudo renew-host-certs update                   pull from Gitea, show diff, install on confirm
+#
+# The CA key only ever exists decrypted in /run/user/<uid>/ca-tmp (tmpfs). The script
+# refuses to run if bastion has swap, so the key cannot be paged to disk, and a trap
+# shreds the directory on every exit path (success, error, Ctrl-C).
+
+set -euo pipefail
+umask 077
+# Fixed PATH: a planted age/ssh-keygen/shred earlier in the admin user's PATH must never run here.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+readonly INSTALL_DIR=/opt/cert-renewal
+readonly CONF_DIR=/etc/cert-renewal
+# Pinned fingerprint of the host CA, from the public key file: ssh-keygen -lf example-host-ca.pub
+# Set it in the repo and review it in the update diff; the wrapper refuses any other key.
+readonly HOST_CA_FP='SHA256:<host-ca-fingerprint>'
+readonly AGE_NAME=example-host-ca.age
+readonly ANSIBLE_PLAYBOOK=/usr/bin/ansible-playbook
+
+RUNTIME_DIR="/run/user/$(id -u)"
+CA_DIR="$RUNTIME_DIR/ca-tmp"
+LIMIT_ARGS=()
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+usage() {
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+# ---------------------------------------------------------------- integrity
+check_install() {
+    [ -d "$INSTALL_DIR" ] || die "$INSTALL_DIR missing - install with: sudo renew-host-certs update"
+    local bad
+    bad=$(find "$INSTALL_DIR" \( ! -user root -o -perm /022 \) -print)
+    [ -z "$bad" ] || die "untrusted ownership/permissions under $INSTALL_DIR:
+$bad"
+}
+
+# Run ansible-playbook with a clean environment: no inherited ANSIBLE_* or PYTHON*
+# variables, no Python user site-packages, and the locked-down config in INSTALL_DIR.
+run_ansible() {
+    env -i \
+        HOME="$HOME" USER="$USER" LOGNAME="${LOGNAME:-$USER}" \
+        PATH=/usr/bin:/bin TERM="${TERM:-dumb}" LANG=C.UTF-8 \
+        ${SSH_AUTH_SOCK:+"SSH_AUTH_SOCK=$SSH_AUTH_SOCK"} \
+        PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+        ANSIBLE_CONFIG="$INSTALL_DIR/ansible.cfg" \
+        "$ANSIBLE_PLAYBOOK" "$INSTALL_DIR/renew.yml" "${LIMIT_ARGS[@]}" "$@"
+}
+
+# ---------------------------------------------------------------- cleanup
+cleanup() {
+    if [ -d "$CA_DIR" ]; then
+        find "$CA_DIR" -type f -exec shred -u {} +
+        rmdir "$CA_DIR"
+    fi
+}
+
+verify_clean() {
+    if [ -e "$CA_DIR" ]; then
+        echo "WARNING: $CA_DIR still exists - run: renew-host-certs --cleanup" >&2
+        return 1
+    fi
+    echo "Cleanup verified: $CA_DIR is gone (CA key shredded)."
+}
+
+# ---------------------------------------------------------------- preflight
+preflight() {
+    [ "$(id -u)" -ne 0 ] || die "run as the admin user, not root"
+    check_install
+    command -v age >/dev/null || die "age is not installed"
+    [ -x "$ANSIBLE_PLAYBOOK" ] || die "$ANSIBLE_PLAYBOOK not found (apt install ansible-core)"
+    [ -z "$(swapon --noheadings --show 2>/dev/null)" ] \
+        || die "swap is enabled on bastion; the CA key could be paged to disk. Refusing."
+    [ "$(findmnt -no FSTYPE "$RUNTIME_DIR" 2>/dev/null)" = tmpfs ] \
+        || die "$RUNTIME_DIR is not a tmpfs (log in over SSH so systemd-logind creates it)"
+    [ ! -e "$CA_DIR" ] \
+        || die "leftover $CA_DIR from an earlier run - run: renew-host-certs --cleanup"
+
+    echo "== Preflight: reachability and signing plan (no key, no become) =="
+    run_ansible -e run_mode=preflight
+}
+
+# ---------------------------------------------------------------- renewal
+do_run() {
+    preflight
+    echo
+    echo "Preflight passed."
+
+    trap cleanup EXIT
+    trap 'echo; echo "Interrupted."; exit 130' INT TERM HUP
+    mkdir -m 700 "$CA_DIR"
+
+    echo
+    echo "On the admin workstation, with the offline drive mounted, copy ONLY the host CA:"
+    echo "    scp <offline-drive>/keys/$AGE_NAME bastion:$CA_DIR/"
+    read -r -p "Press Enter when the copy has finished (Ctrl-C aborts and cleans up)... "
+    [ -f "$CA_DIR/$AGE_NAME" ] || die "$CA_DIR/$AGE_NAME not found"
+
+    echo "Decrypting (age passphrase):"
+    age --decrypt -o "$CA_DIR/host_ca" "$CA_DIR/$AGE_NAME"
+    shred -u "$CA_DIR/$AGE_NAME"
+    chmod 600 "$CA_DIR/host_ca"
+
+    local fp
+    fp=$(ssh-keygen -lf "$CA_DIR/host_ca" | awk '{print $2}')
+    [ "$fp" = "$HOST_CA_FP" ] \
+        || die "CA fingerprint $fp is not the host CA ($HOST_CA_FP). Nothing signed."
+    echo "CA fingerprint matches the host CA."
+
+    local stamp run_dir serial_base rc=0
+    stamp=$(date +%Y%m%d-%H%M%S)
+    run_dir="$HOME/cert-renewal/runs/$stamp"
+    mkdir -p "$run_dir"
+    serial_base="$(date +%Y%m%d%H%M)00"   # unique per run; +host index per cert
+
+    echo
+    echo "== Renewal: enter your sudo password at the BECOME prompt =="
+    run_ansible -K \
+        -e run_mode=run \
+        -e "run_dir=$run_dir" \
+        -e "ca_key=$CA_DIR/host_ca" \
+        -e "serial_base=$serial_base" || rc=$?
+
+    cleanup
+    trap - EXIT INT TERM HUP
+    echo
+    verify_clean || rc=1
+    echo "Public keys and signed certs for this run: $run_dir"
+    [ "$rc" -eq 0 ] || echo "Some hosts failed (exit $rc). Failed hosts keep their old cert; re-run with --limit." >&2
+    exit "$rc"
+}
+
+# ---------------------------------------------------------------- update
+# Files pulled from Gitea, mapped to their place under INSTALL_DIR.
+readonly -a SRC_FILES=(
+    cert-renewal/renew-host-certs
+    cert-renewal/renew.yml
+    cert-renewal/ansible.cfg
+    cert-renewal/README.md
+    cert-renewal/host_vars/bastion.yml
+    inventory/hosts.yml
+)
+dest_for() {
+    case "$1" in
+        cert-renewal/host_vars/bastion.yml) echo inventory/host_vars/bastion.yml ;;
+        cert-renewal/*) echo "${1#cert-renewal/}" ;;
+        inventory/hosts.yml) echo inventory/hosts.yml ;;
+        *) die "unmapped file $1" ;;
+    esac
+}
+
+do_update() {
+    [ "$(id -u)" -eq 0 ] || die "update must run as root: sudo renew-host-certs update"
+    local conf="$CONF_DIR/update.conf" tokfile="$CONF_DIR/gitea.token"
+    for f in "$conf" "$tokfile"; do
+        [ -f "$f" ] || die "$f missing"
+        [ "$(stat -c %U "$f")" = root ] && [ -z "$(find "$f" -perm /077)" ] \
+            || die "$f must be owned by root with mode 600"
+    done
+    local GITEA_URL='' REPO='' BRANCH=main
+    # shellcheck source=/dev/null
+    . "$conf"
+    [ -n "$GITEA_URL" ] && [ -n "$REPO" ] || die "set GITEA_URL and REPO in $conf"
+
+    # UPDATE_TMP is global (not local) so the EXIT trap can still see it after
+    # this function returns; the trap shreds the token header before removing it.
+    UPDATE_TMP=$(mktemp -d)
+    trap 'if [ -n "${UPDATE_TMP:-}" ] && [ -d "$UPDATE_TMP" ]; then shred -u "$UPDATE_TMP/auth.hdr" 2>/dev/null; rm -rf "$UPDATE_TMP"; fi' EXIT
+    local tmp=$UPDATE_TMP
+    printf 'Authorization: token %s\n' "$(tr -d '[:space:]' < "$tokfile")" > "$tmp/auth.hdr"
+    api() { curl -fsS --proto =https -H "@$tmp/auth.hdr" "$GITEA_URL/api/v1/repos/$REPO/$1"; }
+
+    local sha msg
+    api "branches/$BRANCH" > "$tmp/branch.json" || die "cannot reach Gitea at $GITEA_URL"
+    sha=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["commit"]["id"])' < "$tmp/branch.json")
+    msg=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["commit"]["message"].splitlines()[0])' < "$tmp/branch.json")
+
+    mkdir -p "$tmp/new/inventory/host_vars" "$tmp/new/empty"
+    for f in "${SRC_FILES[@]}"; do
+        api "raw/$f?ref=$sha" > "$tmp/new/$(dest_for "$f")" || die "download failed: $f"
+    done
+
+    local current=none
+    [ -f "$INSTALL_DIR/INSTALLED_COMMIT" ] && current=$(cat "$INSTALL_DIR/INSTALLED_COMMIT")
+    mkdir -p "$tmp/old"
+    [ -d "$INSTALL_DIR" ] && cp -a "$INSTALL_DIR/." "$tmp/old/"
+    rm -f "$tmp/old/INSTALLED_COMMIT"
+
+    echo "Installed commit: $current"
+    echo "Gitea $BRANCH:     $sha  ($msg)"
+    echo "Compare this hash with the commit shown in Gitea's web UI."
+    echo
+    if diff -ruN "$tmp/old" "$tmp/new"; then
+        echo "No changes."
+        [ "$current" = "$sha" ] || echo "$sha" > "$INSTALL_DIR/INSTALLED_COMMIT"
+        exit 0
+    fi
+    echo
+    read -r -p "Install these changes into $INSTALL_DIR? Type 'yes': " answer
+    [ "$answer" = yes ] || die "not installed"
+
+    install -d -o root -g root -m 755 "$INSTALL_DIR" "$INSTALL_DIR/inventory" \
+        "$INSTALL_DIR/inventory/host_vars" "$INSTALL_DIR/empty"
+    for f in "${SRC_FILES[@]}"; do
+        local d mode=644
+        d=$(dest_for "$f")
+        [ "$d" = renew-host-certs ] && mode=755
+        install -o root -g root -m "$mode" "$tmp/new/$d" "$INSTALL_DIR/$d"
+    done
+    echo "$sha" > "$INSTALL_DIR/INSTALLED_COMMIT"
+    chmod 644 "$INSTALL_DIR/INSTALLED_COMMIT"
+    ln -sfn "$INSTALL_DIR/renew-host-certs" /usr/local/bin/renew-host-certs
+    echo "Installed $sha into $INSTALL_DIR."
+}
+
+# ---------------------------------------------------------------- main
+mode=run
+while [ $# -gt 0 ]; do
+    case "$1" in
+        update) mode=update ;;
+        --preflight) mode=preflight ;;
+        --cleanup) mode=cleanup ;;
+        --limit) [ $# -ge 2 ] || die "--limit needs a host list"; LIMIT_ARGS=(--limit "$2"); shift ;;
+        -h|--help) usage 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage 1 ;;
+    esac
+    shift
+done
+
+case "$mode" in
+    update) do_update ;;
+    preflight) preflight ;;
+    cleanup) cleanup; verify_clean ;;
+    run) do_run ;;
+esac
