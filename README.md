@@ -95,6 +95,7 @@ Cleanup verified: /run/user/1000/ca-tmp is gone (CA key shredded).
 
 - [air-gap-the-keys](https://github.com/zacharyrichter/air-gap-the-keys): the certificate authority, hardware-backed login and isolated management network this repo operates inside.
 - [diff-is-the-audit](https://github.com/zacharyrichter/diff-is-the-audit): the fleet standards the `host_certs` hosts are held to, using the same notification shim.
+- [renew-and-reload](https://github.com/zacharyrichter/renew-and-reload): the TLS counterpart, certificates for the router, the nodes, the backup server and the proxies by DNS challenge, with a check of what each service actually serves.
 
 Everything here is sanitized: domains are `example.net`, addresses are `10.0.x.x`, and the human account is `admin`.
 
